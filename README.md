@@ -26,7 +26,7 @@ cp .env.example .env
 
 ```bash
 export BOT_TOKEN='токен'
-export ALLOWED_USER_IDS='твой_id,id_мужа'
+export ALLOWED_USER_IDS='id1,id2'
 python main.py
 ```
 
@@ -34,7 +34,7 @@ python main.py
 
 ```powershell
 $env:BOT_TOKEN='токен'
-$env:ALLOWED_USER_IDS='твой_id,id_мужа'
+export ALLOWED_USER_IDS='id1,id2'
 python main.py
 ```
 
