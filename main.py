@@ -12,12 +12,21 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, CallbackQuery, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from openpyxl import load_workbook
 from copy import copy
 from dotenv import load_dotenv
 from openpyxl.workbook.properties import CalcProperties
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    BotCommand,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env')
@@ -96,6 +105,30 @@ def parse_number(value: str) -> float:
     except ValueError:
         raise ValueError('Введи положительное число. Например: 1250 или 1250,50.')
 
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text='💵 Покупка валюты'), KeyboardButton(text='🛒 Расход')],
+            [KeyboardButton(text='📊 Отчёт'), KeyboardButton(text='💱 Курсы')],
+            [KeyboardButton(text='❌ Отмена')],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder='Выбери действие из меню',
+    )
+
+async def cmd_start(message: Message, state: FSMContext):
+    if not await guard_message(message): return
+    await state.clear()
+    await message.answer(
+        'Привет! Я помогу учитывать покупки валюты и расходы, а также собирать Excel-отчёт.\n\n'
+        '/buy — записать покупку валюты\n'
+        '/expense — записать расход\n'
+        '/report — сформировать отчёт за месяц\n'
+        '/rates — показать последние курсы\n'
+        '/cancel — отменить текущий ввод',
+        reply_markup=main_menu_keyboard(),
+    )
+
 
 def currency_keyboard():
     b = InlineKeyboardBuilder()
@@ -110,6 +143,16 @@ def category_keyboard():
     for i, cat in enumerate(CATEGORIES):
         b.button(text=cat, callback_data=f'cat:{i}')
     b.adjust(2)
+    return b.as_markup()
+
+def today_keyboard(prefix: str) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text='Сегодня', callback_data=f'today:{prefix}')
+    return b.as_markup()
+
+def current_month_keyboard() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text='Текущий месяц', callback_data='report:current_month')
     return b.as_markup()
 
 
@@ -160,7 +203,28 @@ async def cmd_report(message: Message, state: FSMContext):
     if not await guard_message(message): return
     await state.clear(); await state.set_state(ReportFlow.month)
     now = datetime.now(TIMEZONE).strftime('%Y-%m')
-    await message.answer(f'За какой месяц собрать отчёт? Введи ГГГГ-ММ. Например, {now}.')
+    await message.answer(
+        f'За какой месяц собрать отчёт? Введи ГГГГ-ММ (например, {now}) или нажми кнопку:',
+        reply_markup=current_month_keyboard(),
+    )
+
+async def report_month(message: Message, state: FSMContext):
+    if not await guard_message(message): return
+    month = (message.text or '').strip()
+    if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', month):
+        return await message.answer(
+            'Формат месяца: ГГГГ-ММ, например 2026-12.',
+            reply_markup=current_month_keyboard(),
+        )
+    await _send_report(message, state, month)
+
+
+async def on_current_month(call: CallbackQuery, state: FSMContext):
+    if not await guard_callback(call): return
+    month = datetime.now(TIMEZONE).strftime('%Y-%m')
+    await call.answer()
+    await call.message.edit_reply_markup(reply_markup=None)
+    await _send_report(call.message, state, month)
 
 async def cmd_rates(message: Message):
     if not await guard_message(message): return
@@ -204,42 +268,94 @@ async def buy_rubles(message: Message, state: FSMContext):
     try: rubles = parse_number(message.text)
     except ValueError as e: return await message.answer(str(e))
     await state.update_data(rubles=rubles); await state.set_state(BuyFlow.bought_on)
-    today = datetime.now(TIMEZONE).date().strftime('%d.%m.%Y')
-    await message.answer(f'Дата покупки валюты? Формат ДД.ММ.ГГГГ. Сегодня — {today}.')
+    await message.answer(
+        'Дата покупки валюты? Введи в формате ДД.ММ.ГГГГ или нажми кнопку:',
+        reply_markup=today_keyboard('buy'),
+    )
+
+async def _save_buy_purchase(target_message: Message, state: FSMContext, bought_on: date):
+    data = await state.get_data()
+    rate = data['rubles'] / data['amount']
+    code = data['currency']
+    with db() as con:
+        con.execute(
+            'INSERT INTO currency_purchases(currency,amount,rubles,rate,bought_on) VALUES(?,?,?,?,?)',
+            (code, data['amount'], data['rubles'], rate, bought_on.isoformat()),
+        )
+    await state.clear()
+    await target_message.answer(
+        f'Покупка сохранена: {data["amount"]:,.2f} {code} за {data["rubles"]:,.2f} RUB.\n'
+        f'Курс: {rate:.4f} RUB за 1 {code}.\n'
+        f'Дата: {bought_on.strftime("%d.%m.%Y")}'
+    )
+
+async def _apply_expense_date(target_message: Message, state: FSMContext, spent_on: date):
+    data = await state.get_data()
+    code = data['currency']
+    with db() as con:
+        row = con.execute(
+            'SELECT rate,bought_on FROM currency_purchases WHERE currency=? AND bought_on<=? '
+            'ORDER BY bought_on DESC,id DESC LIMIT 1',
+            (code, spent_on.isoformat()),
+        ).fetchone()
+    if not row:
+        return await target_message.answer(
+            f'Не нашла покупку {code} на дату {spent_on.strftime("%d.%m.%Y")} или раньше. '
+            'Сначала добавь покупку валюты через /buy. Дату расхода можно ввести снова:',
+            reply_markup=today_keyboard('expense'),
+        )
+    total = data['amount'] * row['rate']
+    await state.update_data(spent_on=spent_on.isoformat(), rate=row['rate'], total_rub=total)
+    await state.set_state(ExpenseFlow.description)
+    await target_message.answer(
+        f'Курс на эту дату: {row["rate"]:.4f} RUB за 1 {code} (покупка от {row["bought_on"]}).\n\n'
+        'Напиши описание расхода:'
+    )
+
+async def _send_report(target_message: Message, state: FSMContext, month: str):
+    try:
+        path = create_report(month)
+    except Exception as e:
+        logging.exception('Report generation failed')
+        return await target_message.answer(f'Не удалось сформировать отчёт: {e}')
+    await state.clear()
+    year, mon = map(int, month.split('-'))
+    next_month = date(year + (mon == 12), mon % 12 + 1, 1).isoformat()
+    with db() as con:
+        count = con.execute(
+            "SELECT COUNT(*) FROM expenses WHERE spent_on>=? AND spent_on<?",
+            (f'{month}-01', next_month),
+        ).fetchone()[0]
+    await target_message.answer_document(
+        FSInputFile(path),
+        caption=(
+            f'Отчёт за {month}. Операций: {count}. '
+            'Суммы в рублях рассчитаны по курсу, сохранённому при внесении каждого расхода.'
+        ),
+    )
 
 async def buy_date(message: Message, state: FSMContext):
     if not await guard_message(message): return
     try: bought_on = parse_date(message.text)
     except ValueError as e: return await message.answer(str(e))
-    data = await state.get_data(); rate = data['rubles'] / data['amount']; code = data['currency']
-    with db() as con:
-        con.execute('INSERT INTO currency_purchases(currency,amount,rubles,rate,bought_on) VALUES(?,?,?,?,?)',
-                    (code, data['amount'], data['rubles'], rate, bought_on.isoformat()))
-    await state.clear()
-    await message.answer(f'Покупка сохранена: {data["amount"]:,.2f} {code} за {data["rubles"]:,.2f} RUB.\nКурс: {rate:.4f} RUB за 1 {code}.\nДата: {bought_on.strftime("%d.%m.%Y")}')
+    await _save_buy_purchase(message, state, bought_on)
 
 async def expense_amount(message: Message, state: FSMContext):
     if not await guard_message(message): return
     try: amount = parse_number(message.text)
     except ValueError as e: return await message.answer(str(e))
     await state.update_data(amount=amount); await state.set_state(ExpenseFlow.spent_on)
-    today = datetime.now(TIMEZONE).date().strftime('%d.%m.%Y')
-    await message.answer(f'Дата расхода? Формат ДД.ММ.ГГГГ. Сегодня — {today}.')
+    await message.answer(
+        'Дата расхода? Введи в формате ДД.ММ.ГГГГ или нажми кнопку:',
+        reply_markup=today_keyboard('expense'),
+    )
+
 
 async def expense_date(message: Message, state: FSMContext):
     if not await guard_message(message): return
     try: spent_on = parse_date(message.text)
     except ValueError as e: return await message.answer(str(e))
-    data = await state.get_data(); code = data['currency']
-    with db() as con:
-        row = con.execute('SELECT rate,bought_on FROM currency_purchases WHERE currency=? AND bought_on<=? ORDER BY bought_on DESC,id DESC LIMIT 1',
-                          (code, spent_on.isoformat())).fetchone()
-    if not row:
-        return await message.answer(f'Не нашла покупку {code} на дату {spent_on.strftime("%d.%m.%Y")} или раньше. Сначала добавь покупку валюты через /buy. Дату расхода можно ввести снова:')
-    total = data['amount'] * row['rate']
-    await state.update_data(spent_on=spent_on.isoformat(), rate=row['rate'], total_rub=total)
-    await state.set_state(ExpenseFlow.description)
-    await message.answer(f'Курс на эту дату: {row["rate"]:.4f} RUB за 1 {code} (покупка от {row["bought_on"]}).\n\nНапиши описание расхода:')
+    await _apply_expense_date(message, state, spent_on)
 
 async def expense_description(message: Message, state: FSMContext):
     if not await guard_message(message): return
@@ -281,6 +397,18 @@ def copy_row_style(ws, source_row, target_row, max_col):
     if source_row in ws.row_dimensions:
         ws.row_dimensions[target_row].height = ws.row_dimensions[source_row].height
 
+async def on_today(call: CallbackQuery, state: FSMContext):
+    if not await guard_callback(call): return
+    kind = call.data.split(':', 1)[1]
+    today = datetime.now(TIMEZONE).date()
+    await call.answer()
+    # Убираем кнопку, чтобы по ней случайно не кликнули дважды
+    await call.message.edit_reply_markup(reply_markup=None)
+
+    if kind == 'buy':
+        await _save_buy_purchase(call.message, state, today)
+    elif kind == 'expense':
+        await _apply_expense_date(call.message, state, today)
 
 def create_report(month: str) -> Path:
     if not TEMPLATE_PATH.exists():
@@ -385,16 +513,46 @@ async def main():
         raise RuntimeError('Не задан BOT_TOKEN. Создай .env по примеру .env.example или задай переменную окружения.')
     init_db()
     bot = Bot(TOKEN)
+
+    # Синяя кнопка "Меню" слева от поля ввода
+    await bot.set_my_commands([
+        BotCommand(command='buy', description='Записать покупку валюты'),
+        BotCommand(command='expense', description='Записать расход'),
+        BotCommand(command='report', description='Сформировать отчёт за месяц'),
+        BotCommand(command='rates', description='Показать последние курсы'),
+        BotCommand(command='cancel', description='Отменить текущий ввод'),
+    ])
+
     dp = Dispatcher()
     dp.message.register(cmd_myid, Command('myid'))
     dp.message.register(cmd_start, CommandStart())
+
     dp.message.register(cmd_buy, Command('buy'))
     dp.message.register(cmd_expense, Command('expense'))
     dp.message.register(cmd_report, Command('report'))
     dp.message.register(cmd_rates, Command('rates'))
     dp.message.register(cmd_cancel, Command('cancel'))
+
+    # Команды и кнопки постоянного меню
+    dp.message.register(cmd_buy, Command('buy'))
+    dp.message.register(cmd_buy, F.text == '💵 Покупка валюты')
+
+    dp.message.register(cmd_expense, Command('expense'))
+    dp.message.register(cmd_expense, F.text == '🛒 Расход')
+
+    dp.message.register(cmd_report, Command('report'))
+    dp.message.register(cmd_report, F.text == '📊 Отчёт')
+
+    dp.message.register(cmd_rates, Command('rates'))
+    dp.message.register(cmd_rates, F.text == '💱 Курсы')
+
+    dp.message.register(cmd_cancel, Command('cancel'))
+    dp.message.register(cmd_cancel, F.text == '❌ Отмена')
+
     dp.callback_query.register(on_currency, F.data.startswith('cur:'))
     dp.callback_query.register(expense_category, F.data.startswith('cat:'))
+    dp.callback_query.register(on_today, F.data.startswith('today:'))
+    dp.callback_query.register(on_current_month, F.data == 'report:current_month')
     dp.message.register(buy_amount, BuyFlow.amount)
     dp.message.register(buy_rubles, BuyFlow.rubles)
     dp.message.register(buy_date, BuyFlow.bought_on)
