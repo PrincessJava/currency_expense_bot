@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import openpyxl
@@ -33,13 +33,13 @@ def sample_template(isolated_env):
 
     ops = wb.active
     ops.title = "Денежные операции"
-    ops.append([None] * 7)  # 1-я строка пустая
+    ops.append([None] * 7)
     ops.append(["Дата", "Описание", "Категория", "Сумма", "Валюта", "Курс", "Итого RUB"])
-    ops.append(["2026-01-01", "Старый пример", "Прочее", 100, "THB", 3.0, "=D3*F3"])
+    ops.append(["01.01.2026", "Старый пример", "Прочее", 100, "THB", 3.0, 300.0])
 
     budget = wb.create_sheet("Бюджет")
-    budget.append([None] * 4)  # 1-я строка пустая
-    budget.append([None] * 4)  # 2-я строка пустая
+    budget.append([None] * 4)
+    budget.append([None] * 4)
     budget.append(["Итог по категориям", None, None, None])
     budget.merge_cells("A3:D3")
     budget.append(["Категория", "План", "Факт", "Разница"])
@@ -67,6 +67,9 @@ def make_callback(data: str, user_id: int = 12345):
     call.answer = AsyncMock()
     call.message = AsyncMock()
     call.message.edit_text = AsyncMock()
+    call.message.edit_reply_markup = AsyncMock()
+    call.message.answer = AsyncMock()
+    call.message.answer_document = AsyncMock()
     return call
 
 
@@ -155,31 +158,68 @@ def test_user_allowed_with_allowlist(monkeypatch):
 
 # ---------- Тесты клавиатур ----------
 
-def test_currency_keyboard():
+def test_currency_keyboard(isolated_env):
     kb = main.currency_keyboard()
     buttons = [btn for row in kb.inline_keyboard for btn in row]
-    assert len(buttons) == len(main.CURRENCIES)
-    assert buttons[0].callback_data == "cur:THB"
+    assert len(buttons) == len(main.DEFAULT_CURRENCIES)
+    assert {b.callback_data for b in buttons} == {"cur:THB", "cur:KZT", "cur:USD"}
 
 
-def test_category_keyboard():
+def test_category_keyboard(isolated_env):
     kb = main.category_keyboard()
     buttons = [btn for row in kb.inline_keyboard for btn in row]
-    assert len(buttons) == len(main.CATEGORIES)
-    assert buttons[0].callback_data == "cat:0"
-    assert buttons[-1].text == main.CATEGORIES[-1]
+    cats = main.get_categories()
+    assert len(buttons) == len(cats)
+    assert buttons[0].callback_data == f"cat:{cats[0]['id']}"
+    assert buttons[-1].text == cats[-1]["name"]
 
 
-# ---------- Тесты БД и генерации отчёта ----------
+# ---------- Тесты БД и справочников ----------
 
-def test_init_db_creates_tables(isolated_env):
+def test_init_db_creates_tables_and_seeds(isolated_env):
     with main.db() as con:
         tables = {
             row["name"]
             for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-    assert "currency_purchases" in tables
-    assert "expenses" in tables
+    assert {"currencies", "categories", "currency_purchases", "expenses"}.issubset(tables)
+    assert len(main.get_currencies()) == len(main.DEFAULT_CURRENCIES)
+    assert len(main.get_categories()) == len(main.DEFAULT_CATEGORIES)
+
+
+def test_categories_crud_and_total_budget(isolated_env, monkeypatch):
+    monkeypatch.setattr(main, "ALLOWED_USER_IDS", set())
+    initial_total = main.get_total_budget()
+
+    # Добавление
+    msg_add = make_message("/add_category Спорт 8000")
+    asyncio.run(main.cmd_add_category(msg_add))
+    assert main.get_total_budget() == pytest.approx(initial_total + 8000.0)
+    assert "Общий бюджет" in msg_add.answer.call_args.args[0]
+
+    # Редактирование названия и суммы
+    msg_edit = make_message("/edit_category Спорт | Фитнес | 10000")
+    asyncio.run(main.cmd_edit_category(msg_edit))
+    assert main.get_total_budget() == pytest.approx(initial_total + 10000.0)
+    names = [r["name"] for r in main.get_categories()]
+    assert "Фитнес" in names
+    assert "Спорт" not in names
+
+    # Удаление
+    msg_del = make_message("/del_category Фитнес")
+    asyncio.run(main.cmd_del_category(msg_del))
+    assert main.get_total_budget() == pytest.approx(initial_total)
+
+
+def test_currencies_crud(isolated_env, monkeypatch):
+    monkeypatch.setattr(main, "ALLOWED_USER_IDS", set())
+    asyncio.run(main.cmd_add_currency(make_message("/add_currency EUR Евро (EUR)")))
+    codes = {r["code"] for r in main.get_currencies()}
+    assert "EUR" in codes
+
+    asyncio.run(main.cmd_del_currency(make_message("/del_currency EUR")))
+    codes = {r["code"] for r in main.get_currencies()}
+    assert "EUR" not in codes
 
 
 def test_find_sheet_found_and_missing():
@@ -202,6 +242,11 @@ def test_create_report_invalid_month(sample_template):
 
 def test_create_report_success(sample_template):
     with main.db() as con:
+        con.execute("DELETE FROM categories")
+        con.executemany(
+            "INSERT INTO categories(name, budget) VALUES(?, ?)",
+            [("Еда вне дома", 10000.0), ("Продуктовый", 15000.0)],
+        )
         con.execute(
             "INSERT INTO expenses(spent_on, description, category, amount, currency, rate, total_rub) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -219,8 +264,8 @@ def test_create_report_success(sample_template):
 
     wb = openpyxl.load_workbook(report_path)
     ops = wb["Денежные операции"]
-    assert ops.cell(2, 1).value == "Дата"  # шапка не затёрта
-    assert ops.cell(3, 1).value.date() == date(2026, 12, 10)
+    assert ops.cell(2, 1).value == "Дата"
+    assert ops.cell(3, 1).value == "10.12.2026"
     assert ops.cell(3, 2).value == "Обед"
     assert ops.cell(3, 3).value == "Еда вне дома"
     assert ops.cell(3, 4).value == 500.0
@@ -229,12 +274,14 @@ def test_create_report_success(sample_template):
     assert ops.cell(3, 7).value == 1400.0
 
     budget = wb["Бюджет"]
-    assert budget.cell(5, 3).value == 1400.0   # факт: Еда вне дома
-    assert budget.cell(5, 4).value == 8600.0   # остаток: 10000 - 1400
-    assert budget.cell(6, 3).value == 0.0      # факт: Продуктовый
-    assert budget.cell(7, 2).value == 25000.0  # итого план
-    assert budget.cell(7, 3).value == 1400.0   # итого факт
-    assert budget.cell(7, 4).value == 23600.0  # итого остаток
+    assert budget.cell(5, 1).value == "Еда вне дома"
+    assert budget.cell(5, 3).value == 1400.0
+    assert budget.cell(5, 4).value == 8600.0
+    assert budget.cell(6, 3).value == 0.0
+    assert budget.cell(7, 1).value == "Итого"
+    assert budget.cell(7, 2).value == 25000.0
+    assert budget.cell(7, 3).value == 1400.0
+    assert budget.cell(7, 4).value == 23600.0
 
 
 # ---------- Тесты обработчиков (async) ----------
@@ -282,6 +329,19 @@ def test_buy_flow_saves_purchase(isolated_env, monkeypatch):
     assert row["bought_on"] == "2026-12-20"
 
 
+def test_on_today_buy(isolated_env, monkeypatch):
+    monkeypatch.setattr(main, "ALLOWED_USER_IDS", set())
+    state = make_state({"currency": "THB", "amount": 500.0, "rubles": 1400.0})
+    call = make_callback("today:buy")
+    asyncio.run(main.on_today(call, state))
+
+    expected_date = datetime.now(main.TIMEZONE).date().isoformat()
+    with main.db() as con:
+        row = con.execute("SELECT * FROM currency_purchases").fetchone()
+    assert row is not None
+    assert row["bought_on"] == expected_date
+
+
 def test_expense_flow_without_purchase(isolated_env, monkeypatch):
     monkeypatch.setattr(main, "ALLOWED_USER_IDS", set())
     state = make_state({"currency": "USD", "amount": 50.0})
@@ -298,19 +358,20 @@ def test_expense_flow_saves_expense(isolated_env, monkeypatch):
             "VALUES (?, ?, ?, ?, ?)",
             ("THB", 1000.0, 2800.0, 2.8, "2026-12-01"),
         )
+    cat = main.get_categories()[1]
 
     state = make_state(current_state=main.ExpenseFlow.currency.state)
     asyncio.run(main.on_currency(make_callback("cur:THB"), state))
     asyncio.run(main.expense_amount(make_message("200"), state))
     asyncio.run(main.expense_date(make_message("15.12.2026"), state))
     asyncio.run(main.expense_description(make_message("Кофе"), state))
-    asyncio.run(main.expense_category(make_callback("cat:1"), state))
+    asyncio.run(main.expense_category(make_callback(f"cat:{cat['id']}"), state))
 
     with main.db() as con:
         row = con.execute("SELECT * FROM expenses").fetchone()
     assert row is not None
     assert row["description"] == "Кофе"
-    assert row["category"] == main.CATEGORIES[1]
+    assert row["category"] == cat["name"]
     assert row["total_rub"] == pytest.approx(560.0)
 
 
@@ -351,6 +412,14 @@ def test_report_month_success(sample_template, monkeypatch):
     assert "2026-12" in caption
     assert "Операций: 1" in caption
 
+
+def test_on_current_month(sample_template, monkeypatch):
+    monkeypatch.setattr(main, "ALLOWED_USER_IDS", set())
+    call = make_callback("report:current_month")
+    asyncio.run(main.on_current_month(call, make_state()))
+    call.message.answer_document.assert_awaited_once()
+
+
 def test_create_report_with_real_template(tmp_path, monkeypatch):
     """Проверяет create_report на реальном template.xlsx с объединёнными ячейками."""
     db_path = tmp_path / "real_test.sqlite3"
@@ -373,11 +442,10 @@ def test_create_report_with_real_template(tmp_path, monkeypatch):
     wb = openpyxl.load_workbook(report_path)
 
     ops = wb["Денежные операции"]
-    # Заголовки во 2-й строке не должны затереться
     assert ops.cell(2, 1).value == "Дата"
-    # Первая операция должна быть в 3-й строке
+    assert ops.cell(3, 1).value == "10.12.2026"
     assert ops.cell(3, 2).value == "Обед"
-    assert ops.cell(3, 7).value == 1400.0  # было "== '=D3*F3'"
+    assert ops.cell(3, 7).value == 1400.0
 
     budget = wb["Бюджет"]
     assert budget.cell(3, 1).value == "Итог по категориям"
