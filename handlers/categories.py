@@ -1,4 +1,5 @@
 import sqlite3
+import logging
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -15,7 +16,7 @@ from states import CategoryFlow
 from utils import guard_callback, guard_message, parse_number
 
 router = Router()
-
+logger = logging.getLogger(__name__)
 
 def _categories_text() -> str:
     rows = get_categories()
@@ -160,6 +161,7 @@ async def cat_edit_name(message: Message, state: FSMContext):
     try:
         with db() as con:
             con.execute('UPDATE categories SET name=? WHERE id=?', (new_name, cat_id))
+            logger.info('Категория изменена: id=%s, новое значение (user=%s)', cat_id, message.from_user.id)
         await state.clear()
         await message.answer(
             f'Название обновлено на «{new_name}».\n\n' + _categories_text(),
@@ -181,6 +183,7 @@ async def cat_edit_budget(message: Message, state: FSMContext):
     cat_id = data['edit_cat_id']
     with db() as con:
         con.execute('UPDATE categories SET budget=? WHERE id=?', (new_budget, cat_id))
+        logger.info('Категория изменена: id=%s, новое значение (user=%s)', cat_id, message.from_user.id)
     await state.clear()
     await message.answer(
         f'Бюджет обновлён ({new_budget:,.2f} RUB).\n\n' + _categories_text(),
@@ -206,6 +209,7 @@ async def cmd_add_category(message: Message):
     try:
         with db() as con:
             con.execute('INSERT INTO categories(name, budget) VALUES(?, ?)', (name, budget))
+            logger.info('Категория добавлена: name=%r, budget=%.2f (user=%s)', name, budget, message.from_user.id)
         await message.answer(
             f'Категория «{name}» добавлена (бюджет: {budget:,.2f} RUB).\n'
             + format_total_budget_line()
@@ -255,6 +259,7 @@ async def cmd_del_category(message: Message):
         return await message.answer('Использование: /del_category Название')
     with db() as con:
         cur = con.execute('DELETE FROM categories WHERE name=?', (name,))
+        logger.info('Категория удалена: name=%r (user=%s)', name, message.from_user.id)
     if cur.rowcount:
         await message.answer(
             f'Категория «{name}» удалена. Старые расходы сохранены.\n'

@@ -3,7 +3,9 @@ from datetime import date, datetime
 from aiogram.types import CallbackQuery, Message
 
 import config
+import logging
 
+logger = logging.getLogger('auth')
 
 def parse_date(value: str) -> date:
     value = value.strip()
@@ -35,6 +37,7 @@ async def guard_message(message: Message) -> bool:
             'У этого бота нет доступа для твоего аккаунта. '
             'Попроси владельца добавить твой ID в ALLOWED_USER_IDS.'
         )
+        logger.warning('Отказ в доступе: user_id=%s', message.from_user.id)
         return False
     return True
 
@@ -42,5 +45,6 @@ async def guard_message(message: Message) -> bool:
 async def guard_callback(call: CallbackQuery) -> bool:
     if not user_allowed(call.from_user.id):
         await call.answer('Нет доступа', show_alert=True)
+        logger.warning('Отказ в доступе: user_id=%s', call.from_user.id)
         return False
     return True

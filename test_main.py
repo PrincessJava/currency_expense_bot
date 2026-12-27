@@ -466,3 +466,30 @@ def test_create_report_with_real_template(tmp_path, monkeypatch):
     assert budget.cell(6, 3).value == 1400.0   # 'Еда вне дома'
     assert budget.cell(6, 4).value == 23600.0  # 25000 - 1400
     assert budget.cell(17, 3).value == 1400.0  # 'Итого' факт
+
+def test_expense_notifies_other_users(isolated_env, monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_USER_IDS", {"111", "222"})
+    with db.db() as con:
+        con.execute(
+            "INSERT INTO currency_purchases(currency, amount, rubles, rate, bought_on) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("THB", 1000.0, 2800.0, 2.8, "2026-12-01"),
+        )
+    cat = db.get_categories()[0]
+    state = make_state({
+        "currency": "THB",
+        "amount": 100.0,
+        "spent_on": "2026-12-15",
+        "rate": 2.8,
+        "total_rub": 280.0,
+        "description": "Кофе",
+    })
+    call = make_callback(f"cat:{cat['id']}", user_id=111)
+    call.from_user.first_name = "Рита"
+    call.bot = AsyncMock()
+
+    asyncio.run(expense.expense_category(call, state))
+
+    call.bot.send_message.assert_awaited_once()
+    assert call.bot.send_message.call_args.kwargs["chat_id"] == 222
+    assert "Рита" in call.bot.send_message.call_args.kwargs["text"]

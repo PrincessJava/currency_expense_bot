@@ -6,10 +6,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 import config
+import logging
 from db import db
 from keyboards import category_keyboard, currency_keyboard, today_keyboard
 from states import ExpenseFlow
 from utils import guard_callback, guard_message, parse_date, parse_number
+logger = logging.getLogger(__name__)
 
 router = Router()
 
@@ -126,10 +128,36 @@ async def expense_category(call: CallbackQuery, state: FSMContext):
                 data['total_rub'],
             ),
         )
+    logger.info(
+        'Расход: user=%s, %.2f %s (%.2f RUB), категория=%r, описание=%r, дата=%s',
+        call.from_user.id, data['amount'], data['currency'],
+        data['total_rub'], category, data['description'], data['spent_on'],
+    )
     await state.clear()
     await call.answer()
-    await call.message.edit_text(
+
+    formatted_date = datetime.fromisoformat(data['spent_on']).strftime('%d.%m.%Y')
+    summary_text = (
         f"Расход сохранён: {data['amount']:,.2f} {data['currency']} — {data['total_rub']:,.2f} RUB.\n"
-        f"Дата: {datetime.fromisoformat(data['spent_on']).strftime('%d.%m.%Y')}\n"
+        f"Дата: {formatted_date}\n"
         f"{data['description']} · {category}\nКурс: {data['rate']:.4f}"
     )
+    await call.message.edit_text(summary_text)
+
+    # Уведомляем остальных участников из ALLOWED_USER_IDS
+    author_id = str(call.from_user.id)
+    author_name = call.from_user.first_name or call.from_user.username or f'ID {author_id}'
+    notify_text = (
+        f"💸 {author_name} добавил(а) расход:\n"
+        f"{data['amount']:,.2f} {data['currency']} — {data['total_rub']:,.2f} RUB\n"
+        f"Дата: {formatted_date}\n"
+        f"{data['description']} · {category}"
+    )
+    for uid in config.ALLOWED_USER_IDS:
+        if uid == author_id:
+            continue
+        try:
+            await call.bot.send_message(chat_id=int(uid), text=notify_text)
+        except Exception as e:
+            logging.warning('Не удалось отправить уведомление пользователю %s: %s', uid, e)
+

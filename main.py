@@ -7,7 +7,13 @@ from aiogram.types import BotCommand, FSInputFile
 import config
 from db import init_db, backup_db
 from handlers import buy, categories, common, expense, report
+from middlewares import LoggingMiddleware
 
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | %(levelname)-7s | %(name)s | %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+)
 
 async def main():
     if not config.TOKEN:
@@ -43,6 +49,8 @@ async def main():
     ])
 
     dp = Dispatcher()
+    dp.message.middleware(LoggingMiddleware())
+    dp.callback_query.middleware(LoggingMiddleware())
     dp.include_router(common.router)
     dp.include_router(buy.router)
     dp.include_router(expense.router)

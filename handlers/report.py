@@ -15,6 +15,7 @@ from states import ReportFlow
 from utils import guard_callback, guard_message
 
 router = Router()
+logger = logging.getLogger(__name__)
 
 
 async def _send_report(target_message: Message, state: FSMContext, month: str):
@@ -31,13 +32,14 @@ async def _send_report(target_message: Message, state: FSMContext, month: str):
             'SELECT COUNT(*) FROM expenses WHERE spent_on>=? AND spent_on<?',
             (f'{month}-01', next_month),
         ).fetchone()[0]
-    await target_message.answer_document(
-        FSInputFile(path),
-        caption=(
-            f'Отчёт за {month}. Операций: {count}. '
-            'Суммы в рублях рассчитаны по курсу, сохранённому при внесении каждого расхода.'
-        ),
-    )
+        logger.info('Отчёт сформирован: month=%s, операций=%d, файл=%s', month, count, path.name)
+        await target_message.answer_document(
+            FSInputFile(path),
+            caption=(
+                f'Отчёт за {month}. Операций: {count}. '
+                'Суммы в рублях рассчитаны по курсу, сохранённому при внесении каждого расхода.'
+            ),
+        )
 
 
 @router.message(Command('report'))
