@@ -1,4 +1,5 @@
 import sqlite3
+import logging
 
 from aiogram import Router
 from aiogram.filters import Command, CommandStart
@@ -10,7 +11,7 @@ from states import BuyFlow, ExpenseFlow
 from utils import guard_callback, guard_message
 
 router = Router()
-
+logger = logging.getLogger(__name__)
 
 @router.message(Command('myid'))
 async def cmd_myid(message: Message):
@@ -77,6 +78,7 @@ async def cmd_add_currency(message: Message):
     try:
         with db() as con:
             con.execute('INSERT INTO currencies(code, label) VALUES(?, ?)', (code, label))
+            logger.info('Валюта добавлена: %s (%s) user=%s', code, label, message.from_user.id)
         await message.answer(f'Валюта {code} («{label}») добавлена.')
     except sqlite3.IntegrityError:
         await message.answer(f'Валюта {code} уже существует.')
@@ -92,6 +94,7 @@ async def cmd_del_currency(message: Message):
     with db() as con:
         cur = con.execute('DELETE FROM currencies WHERE code=?', (code,))
     if cur.rowcount:
+        logger.info('Валюта удалена: %s user=%s', code, message.from_user.id)
         await message.answer(f'Валюта {code} удалена. Старые покупки и расходы сохранены.')
     else:
         await message.answer(f'Валюта {code} не найдена.')
@@ -109,7 +112,7 @@ async def on_currency(call: CallbackQuery, state: FSMContext):
     await state.update_data(currency=code)
     if current == BuyFlow.currency.state:
         await state.set_state(BuyFlow.amount)
-        await call.message.edit_text(f'Сколько {code} купила? Введи сумму.')
+        await call.message.edit_text(f'Сколько {code} куплено? Введи сумму.')
     elif current == ExpenseFlow.currency.state:
         await state.set_state(ExpenseFlow.amount)
         await call.message.edit_text(f'Сколько {code} списано? Введи сумму.')

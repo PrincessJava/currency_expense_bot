@@ -6,13 +6,14 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 import config
+import logging
 from db import db
 from keyboards import currency_keyboard, today_keyboard
 from states import BuyFlow
 from utils import guard_callback, guard_message, parse_date, parse_number
 
 router = Router()
-
+logger = logging.getLogger(__name__)
 
 async def _save_buy_purchase(target_message: Message, state: FSMContext, bought_on: date):
     data = await state.get_data()
@@ -23,6 +24,10 @@ async def _save_buy_purchase(target_message: Message, state: FSMContext, bought_
             'INSERT INTO currency_purchases(currency,amount,rubles,rate,bought_on) VALUES(?,?,?,?,?)',
             (code, data['amount'], data['rubles'], rate, bought_on.isoformat()),
         )
+    logger.info(
+        'Покупка валюты: user=%s, %.2f %s за %.2f RUB (курс %.4f, дата %s)',
+        target_message.chat.id, data['amount'], code, data['rubles'], rate, bought_on.isoformat(),
+    )
     await state.clear()
     await target_message.answer(
         f'Покупка сохранена: {data["amount"]:,.2f} {code} за {data["rubles"]:,.2f} RUB.\n'
